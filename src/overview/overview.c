@@ -28,6 +28,28 @@ struct ov_card_surface {
 		destroy; /* Removes the node when the surface is destroyed. */
 };
 
+/* While the overview is open, a monitor also shows its user-minimized
+ * windows as cards. Scratchpad-hidden windows stay out. */
+bool overview_client_shown(Client *c, Monitor *m) {
+	if (!c || !m || c->mon != m)
+		return false;
+	if (c->isunglobal || client_is_x11_popup(c))
+		return false;
+	if (c->isminimized)
+		return c->user_minimized;
+	return VISIBLEON(c, m);
+}
+
+/* Minimized cards are dimmed so they read as minimized. */
+static void overview_card_apply_opacity(Client *c) {
+	if (!c)
+		return;
+	double opacity = c->isminimized ? 0.55 : 1.0;
+	struct ov_card_surface *entry;
+	wl_list_for_each(entry, &c->ov_card_surfaces, link)
+		wlr_scene_buffer_set_opacity(entry->buffer, opacity);
+}
+
 // Returns 0 when the target window shares its tag with other windows.
 uint32_t want_restore_fullscreen(Client *target_client) {
 	Client *c = NULL;
@@ -91,6 +113,9 @@ void overview_card_surface_add(struct wlr_surface *surface, int sx, int sy,
 	wl_signal_add(&surface->events.destroy, &entry->destroy);
 
 	wl_list_insert(&c->ov_card_surfaces, &entry->link);
+
+	if (c->isminimized)
+		wlr_scene_buffer_set_opacity(entry->buffer, 0.55);
 }
 // Updates card position and scale from the current geometry; content origin
 // uses client_get_clip geometry offset.
@@ -99,8 +124,37 @@ void overview_layout_card(Client *c) {
 		return;
 
 	struct wlr_box geo = c->animation.current;
-	if (geo.width <= 0 || geo.height <= 0)
-		client_get_geometry(c, &geo);
+	if (geo.width <= 0 || geo.height <= 0) {
+		if (c->ov_placeholder)
+			geo = c->geom;
+		else
+			client_get_geometry(c, &geo);
+	}
+
+	/* A minimized window with no usable buffer gets a placeholder card: a
+	 * plain body with its title. */
+	if (c->ov_placeholder) {
+		int32_t w = geo.width > 0 ? geo.width : 200;
+		int32_t h = geo.height > 0 ? geo.height : 120;
+		wlr_scene_node_set_position(&c->ov_card_tree->node, 0, 0);
+		wlr_scene_node_set_position(&c->ov_placeholder->node, 0, 0);
+		wlr_scene_rect_set_size(c->ov_placeholder, w, h);
+		if (c->ov_placeholder_title) {
+			const char *title = client_get_title(c);
+			mango_jump_label_node_update(c->ov_placeholder_title,
+										 title && title[0] ? title : "(no title)",
+										 1.0);
+			int32_t tw = c->ov_placeholder_title->logical_width;
+			int32_t th = c->ov_placeholder_title->logical_height;
+			wlr_scene_node_set_position(&c->ov_placeholder_title->scene->node,
+										(w - tw) / 2, (h - th) / 2);
+			wlr_scene_node_set_enabled(&c->ov_placeholder_title->scene->node,
+									   tw > 0 && th > 0);
+		}
+		overview_update_jump_label(c);
+		return;
+	}
+
 	int32_t bw = (int32_t)c->bw;
 	int32_t w = geo.width - 2 * bw;
 	int32_t h = geo.height - 2 * bw;
@@ -201,6 +255,7 @@ void overview_layout_card(Client *c) {
 		wlr_scene_buffer_set_source_box(entry->buffer, &src);
 	}
 
+	overview_card_apply_opacity(c);
 	overview_update_jump_label(c);
 }
 
@@ -242,6 +297,12 @@ void overview_destroy_card(Client *c) {
 	if (!c->ov_card_tree)
 		return;
 
+	if (c->ov_placeholder_title) {
+		mango_jump_label_node_destroy(c->ov_placeholder_title);
+		c->ov_placeholder_title = NULL;
+	}
+	c->ov_placeholder = NULL; /* a child of the card tree, destroyed below */
+
 	struct ov_card_surface *entry, *tmp;
 	wl_list_for_each_safe(entry, tmp, &c->ov_card_surfaces, link) {
 		wl_list_remove(&entry->commit.link);
@@ -265,8 +326,8 @@ void overview_card_set_corner_radii(Client *c, struct fx_corner_radii corners) {
 void overview_backup_surface(Client *c) {
 	if (c->ov_card_tree)
 		return;
-	if (!client_surface(c) || !client_surface(c)->mapped)
-		return;
+	struct wlr_surface *surface = client_surface(c);
+	bool mapped = surface && surface->mapped;
 
 	// Disables the real surface tree.
 	c->overview_scene_surface = c->scene_surface;
@@ -280,9 +341,21 @@ void overview_backup_surface(Client *c) {
 	if (!c->ov_card_tree)
 		return;
 
-	// Walks the surface tree and creates a card node per surface.
-	wlr_surface_for_each_surface(client_surface(c), overview_card_surface_add,
-								 c);
+	if (mapped) {
+		// Walks the surface tree and creates a card node per surface.
+		wlr_surface_for_each_surface(surface, overview_card_surface_add, c);
+	} else {
+		/* No usable buffer (e.g. a minimized window that never committed
+		 * one): a placeholder card with its title, rather than skipping it. */
+		c->ov_placeholder = wlr_scene_rect_create(
+			c->ov_card_tree, 1, 1, config.dim_unfocused_color);
+		wlr_scene_node_set_enabled(&c->ov_placeholder->node, true);
+		c->ov_placeholder_title =
+			mango_jump_label_node_create(c->ov_card_tree, config.jumplabeldata);
+	}
+
+	/* A minimized window only becomes visible now that it has a card. */
+	client_update_visibility(c);
 
 	// The card tree is created at the scene top; enabled jump labels are raised
 	// above the cards.
