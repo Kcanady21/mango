@@ -141,6 +141,7 @@ struct Client {
 	struct wlr_scene_tree *ov_card_tree; /* Overview card tree (root surface
 											plus all subsurface nodes). */
 	struct wl_list ov_card_surfaces;	 /* struct ov_card_surface list */
+	struct wl_list popups;				 /* Popup::link, XDG toplevel popups */
 
 	struct wlr_xdg_toplevel_decoration_v1 *decoration;
 	struct wl_listener foreign_activate_request;
@@ -489,6 +490,7 @@ bool client_group_swap_focus(Client *c);
 void client_focus_group_member(Client *c);
 void client_check_tab_node_visible(Client *c);
 void client_raise_group(Client *c);
+bool client_has_open_popup(Client *c);
 void client_reparent_group(Client *c);
 void client_handle_decorate_click(MangoBarDecoration *gb);
 void client_set_group_mon(Client *c, Monitor *m);
