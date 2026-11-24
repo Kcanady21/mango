@@ -23,6 +23,7 @@
 #include "mango/switcher/switcher.h"
 #include "mango/draw/window-menu.h"
 #include "mango/workspace_overview/workspace_overview.h"
+#include <math.h>
 #include <scenefx/types/wlr_scene.h>
 #include <wlr/backend/libinput.h>
 #include <wlr/types/wlr_cursor.h>
@@ -847,7 +848,6 @@ void handle_cursor_motion_absolute(struct wl_listener *listener, void *data) {
 	if (check_trackpad_disabled(event->pointer)) {
 		return;
 	}
-
 	if (!event->time_msec) /* this is 0 with virtual pointer */
 		wlr_cursor_warp_absolute(server.cursor, &event->pointer->base, event->x,
 								 event->y);
@@ -1019,7 +1019,7 @@ void pointer_resize_floating_window(Client *gc, double x, double y) {
 	uint32_t edge = server.resize_edge;
 	int32_t bw = (int32_t)gc->bw;
 	int32_t min_w = 1 + 2 * bw;
-	int32_t min_h = 1 + 2 * bw;
+	int32_t min_h = 1 + 2 * bw + client_group_bar_inset(gc);
 	int32_t cdx = 0, cdy = 0;
 	struct wlr_box box = gc->geom;
 
@@ -1350,6 +1350,10 @@ void pointer_end_grab_client(bool follow_pointer) {
 			apply_window_snap(gc);
 	}
 	gc->drag_to_tile = false;
+	gc->drag_from_bar = false;
+	if (gc->group_bar_shown) {
+		client_group_bar_schedule_hide(gc);
+	}
 	if (server.drop_client) {
 		server.drop_client->enable_drop_area_draw = false;
 		client_set_drop_area(server.drop_client);
@@ -1514,22 +1518,33 @@ void pointer_process_motion(uint32_t time, struct wlr_input_device *device,
 	node_at_point(server.cursor->x, server.cursor->y, &surface, &c, NULL, &bar,
 				  &sx, &sy);
 
+	client_group_bar_pointer_motion(c, bar);
+
 	/* While a grab owns the pointer the bar under it is not really hovered. */
 	if (server.cursor_mode != CurMove && server.cursor_mode != CurResize) {
 		MangoBarDecoration *hover = NULL;
+		int32_t hover_button = -1;
 		if (bar) {
 			double lx = server.cursor->x - bar->scene->node.x;
 			double ly = server.cursor->y - bar->scene->node.y;
-			if (mango_bar_decoration_close_contains(bar, lx, ly))
+			hover_button = mango_bar_decoration_button_at(bar, lx, ly);
+			if (hover_button >= 0 ||
+				(!bar->titlebar &&
+				 mango_bar_decoration_close_contains(bar, lx, ly))) {
 				hover = bar;
+				if (hover_button < 0)
+					hover_button = 2;
+			}
 		}
-		if (server.group_bar_hover != hover) {
+		if (server.group_bar_hover != hover ||
+			server.group_bar_hover_button != hover_button) {
 			if (server.group_bar_hover)
-				mango_bar_decoration_set_close_hover(server.group_bar_hover,
-													 false);
+				mango_bar_decoration_set_hover_button(server.group_bar_hover,
+													  -1);
 			if (hover)
-				mango_bar_decoration_set_close_hover(hover, true);
+				mango_bar_decoration_set_hover_button(hover, hover_button);
 			server.group_bar_hover = hover;
+			server.group_bar_hover_button = hover_button;
 		}
 	}
 
@@ -1559,8 +1574,10 @@ void pointer_process_motion(uint32_t time, struct wlr_input_device *device,
 				if (client_is_group_member(dc))
 					client_group_leave(dc);
 				client_focus(dc, 1);
+				dc->drag_from_bar = true;
 				pointer_begin_move_resize(dc, CurMove, server.cursor->x,
 										  server.cursor->y, 0);
+				client_group_bar_hold(dc);
 			}
 		}
 	}
@@ -1582,7 +1599,8 @@ void pointer_process_motion(uint32_t time, struct wlr_input_device *device,
 			.width = server.grab_client->geom.width,
 			.height = server.grab_client->geom.height};
 		Client *target = NULL;
-		if (server.grab_client->drag_to_tile)
+		if (server.grab_client->drag_to_tile ||
+			server.grab_client->drag_from_bar)
 			target = group_bar_target_at(server.cursor->x, server.cursor->y,
 										 server.grab_client);
 		server.drop_to_group = target != NULL;
@@ -1991,6 +2009,40 @@ void pointer_place_drag_tile(Client *c) {
 	pointer_place_drag_tile_on(c, find_closest_tiled_client(c));
 }
 
+static Client *group_bar_action_client(MangoBarDecoration *bar, int32_t button) {
+	if (!bar || !bar->node_data)
+		return NULL;
+	Client *c = bar->node_data;
+	/* The small close button belongs to its own segment/tab; min and max
+	 * act on the focused member of the strip. */
+	if (button == 2)
+		return c;
+	if (client_is_group_member(c)) {
+		Client *focused = client_group_focused(client_group_head(c));
+		if (focused)
+			return focused;
+	}
+	return c;
+}
+
+static void group_bar_fire_button(MangoBarDecoration *bar, int32_t button) {
+	Client *c = group_bar_action_client(bar, button);
+	if (!c || c->iskilling)
+		return;
+	Arg arg = {.tc = c};
+	switch (button) {
+	case 0:
+		minimize_window(&arg);
+		break;
+	case 1:
+		toggle_maximize_screen(&arg);
+		break;
+	case 2:
+		pending_kill_client(c);
+		break;
+	}
+}
+
 bool pointer_process_button_press(struct wlr_pointer_button_event *event) {
 	uint32_t mods;
 	Client *c = NULL;
@@ -2104,16 +2156,46 @@ bool pointer_process_button_press(struct wlr_pointer_button_event *event) {
 			Client *tc = bar->node_data;
 			double lx = server.cursor->x - bar->scene->node.x;
 			double ly = server.cursor->y - bar->scene->node.y;
+			int32_t button = mango_bar_decoration_button_at(bar, lx, ly);
 
-			if (mango_bar_decoration_close_contains(bar, lx, ly)) {
-				pending_kill_client(tc);
+			if (button >= 0) {
+				/* A button never starts a drag or a double-click. */
+				client_group_bar_hold(tc);
+				server.group_bar_pressed_bar = bar;
+				server.group_bar_pressed_button = button;
+				server.group_bar_last_click_bar = NULL;
+				mango_bar_decoration_set_hover_button(bar, button);
+				mango_bar_decoration_set_pressed_button(bar, button);
 				return true;
 			}
 
 			client_handle_decorate_click(bar);
 
-			if (!tc->isfullscreen && !tc->ismaximizescreen &&
-				!client_is_unmanaged(tc)) {
+			uint32_t now = event->time_msec;
+			bool double_click =
+				server.group_bar_last_click_bar == bar &&
+				now >= server.group_bar_last_click_ms &&
+				now - server.group_bar_last_click_ms <=
+					(uint32_t)config.group_bar_double_click_ms &&
+				fabs(server.cursor->x - server.group_bar_last_click_x) <= 5.0 &&
+				fabs(server.cursor->y - server.group_bar_last_click_y) <= 5.0;
+
+			client_group_bar_hold(tc);
+
+			if (double_click) {
+				/* The member whose tab was double-clicked. */
+				toggle_maximize_screen(&(Arg){.tc = tc});
+				server.group_bar_last_click_bar = NULL;
+				server.group_bar_double_click_suppress = true;
+				return true;
+			}
+
+			server.group_bar_last_click_bar = bar;
+			server.group_bar_last_click_ms = now;
+			server.group_bar_last_click_x = server.cursor->x;
+			server.group_bar_last_click_y = server.cursor->y;
+
+			if (!tc->isfullscreen && !client_is_unmanaged(tc)) {
 				server.group_bar_drag_pending = true;
 				server.group_bar_drag_client = tc;
 				server.group_bar_drag_x = server.cursor->x;
@@ -2132,6 +2214,7 @@ bool pointer_process_button_press(struct wlr_pointer_button_event *event) {
 		/* Right-click on a tab or group bar: window menu for that window. */
 		if (bar && bar->node_data && event->button == BTN_RIGHT &&
 			!CLEANMASK(keyboard_hard_modifiers())) {
+			client_group_bar_hold((Client *)bar->node_data);
 			window_menu_open((Client *)bar->node_data, server.cursor->x,
 							 server.cursor->y);
 			return true;
@@ -2178,18 +2261,53 @@ bool pointer_process_button_press(struct wlr_pointer_button_event *event) {
 				return true;
 		}
 		break;
-	case WL_POINTER_BUTTON_STATE_RELEASED:
+	case WL_POINTER_BUTTON_STATE_RELEASED: {
+		/* The workspace overview is modal: while it is active it gets the
+		 * release first, unless the press landed on a top/overlay layer. */
 		route_to_wsov_layer = wsov_direct_layer_pointer_pressed;
 		wsov_direct_layer_pointer_pressed = false;
 		if (!server.session_locked && workspace_overview_is_active() &&
 			!route_to_wsov_layer)
 			return workspace_overview_handle_button(event);
 
+		Client *bar_click_client = server.group_bar_drag_client;
+		MangoBarDecoration *pressed_bar = server.group_bar_pressed_bar;
+		int32_t pressed_button = server.group_bar_pressed_button;
+		server.group_bar_pressed_bar = NULL;
+		server.group_bar_pressed_button = -1;
+
+		if (server.group_bar_double_click_suppress) {
+			server.group_bar_double_click_suppress = false;
+			server.group_bar_drag_pending = false;
+			server.group_bar_drag_client = NULL;
+			server.group_bar_last_click_bar = NULL;
+			return true;
+		}
+
+		if (pressed_bar) {
+			double lx = server.cursor->x - pressed_bar->scene->node.x;
+			double ly = server.cursor->y - pressed_bar->scene->node.y;
+			bool over = mango_bar_decoration_button_at(pressed_bar, lx, ly) ==
+						pressed_button;
+			mango_bar_decoration_set_pressed_button(pressed_bar, -1);
+			mango_bar_decoration_set_hover_button(pressed_bar, -1);
+			server.group_bar_hover = NULL;
+			server.group_bar_hover_button = -1;
+			if (over)
+				group_bar_fire_button(pressed_bar, pressed_button);
+			if (pressed_bar->node_data)
+				client_group_bar_schedule_hide(pressed_bar->node_data);
+			return true;
+		}
+
 		server.group_bar_drag_pending = false;
 		server.drop_to_group = false;
 		server.group_bar_drag_client = NULL;
+		if (bar_click_client)
+			client_group_bar_schedule_hide(bar_click_client);
 		if (server.cursor_mode == CurMove && server.grab_client &&
-			server.grab_client->drag_to_tile) {
+			(server.grab_client->drag_to_tile ||
+			 server.grab_client->drag_from_bar)) {
 			Client *jc = server.grab_client;
 			Client *target =
 				group_bar_target_at(server.cursor->x, server.cursor->y, jc);
@@ -2198,6 +2316,7 @@ bool pointer_process_button_press(struct wlr_pointer_button_event *event) {
 				server.cursor_mode = CurNormal;
 				server.start_drag_window = false;
 				jc->drag_to_tile = false;
+				jc->drag_from_bar = false;
 				if (server.drop_client) {
 					server.drop_client->enable_drop_area_draw = false;
 					client_set_drop_area(server.drop_client);
@@ -2217,6 +2336,7 @@ bool pointer_process_button_press(struct wlr_pointer_button_event *event) {
 			server.cursor_mode = CurNormal;
 		}
 		break;
+	}
 	}
 	/* If the event wasn't handled by the compositor, return false */
 	return false;
