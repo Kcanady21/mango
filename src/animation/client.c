@@ -753,6 +753,16 @@ void client_draw_group_bar(Client *c, struct ivec2 offsets) {
 								   &cur->scene->node);
 		x += w;
 	}
+
+	/* The shown member's scene (and its blur) can sit above a parked
+	 * member's bar in the layer order. Keep every segment above the shown
+	 * frame as well, or the parked segments vanish behind it. */
+	for (cur = client_group_head(c); cur; cur = cur->group_next) {
+		if (cur->group_bar) {
+			wlr_scene_node_place_above(&cur->group_bar->scene->node,
+									   &c->scene->node);
+		}
+	}
 }
 void client_draw_shield(Client *c, struct ivec2 clip_box) {
 
